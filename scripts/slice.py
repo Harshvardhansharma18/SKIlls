@@ -32,6 +32,9 @@ from pathlib import Path
 SIGNALS: list[tuple[str, str]] = [
     (r"\bisBlacklist(ed)?\b",            "blacklist state"),
     (r"\b_?blacklist\w*\b",              "blacklist logic"),
+    (r"\bfrozen\b",                      "freeze state (compliance)"),
+    (r"\b(is)?[Ff]roze?n?\b|\bnotFrozen\b", "freeze gate"),
+    (r"\b(un)?freeze\w*\b",              "freeze/unfreeze control"),
     (r"\bsetApprovalForAll\b",           "operator approval (revoke-trap surface)"),
     (r"\bisApprovedForAll\b",            "operator approval query"),
     (r"\bapprove\s*\(",                  "single-token approval"),

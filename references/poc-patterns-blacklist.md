@@ -135,6 +135,51 @@ function test_AdminCanSeizeActiveCollateral() public {
 
 ---
 
+## BL-05 — ERC20 freeze: approve-gated, transfer-caller-ungated  → CODE class
+
+**Precondition:** an ERC20 compliance token gates `_approve` on the spender's
+freeze/blacklist state (`notFrozen(spender)`) but `_transfer` checks only `from`
+and `to`, not `msg.sender`. (Seen live in FDUSD / `StablecoinV2` → `Stablecoin`.)
+
+**Invariants broken (two, coupled):**
+1. *A holder can always revoke an allowance.* — `approve(spender, 0)` reverts once
+   the spender is frozen, so the approval is stuck.
+2. *Freezing an address stops it from moving value.* — a frozen spender holding a
+   `type(uint256).max` allowance still drains the holder, because the max-allowance
+   path skips `_spendAllowance`'s `_approve` call and `_transfer` never checks the
+   caller.
+
+**Exploit:** holder grants infinite approval → admin freezes the spender →
+holder's `approve(spender, 0)` reverts (can't revoke) → frozen spender calls
+`transferFrom(holder, cleanDest, amount)` and succeeds.
+
+```solidity
+function test_FrozenSpenderDrains_AndHolderCantRevoke() public {
+    vm.prank(holder); token.approve(spender, type(uint256).max);
+    token.freeze(spender);                       // admin compliance action
+
+    vm.prank(holder);
+    vm.expectRevert();                           // (1) revoke trap
+    token.approve(spender, 0);
+
+    vm.prank(spender);
+    token.transferFrom(holder, dest, amount);    // (2) freeze bypassed
+    assert(token.balanceOf(dest) == amount);
+}
+```
+
+**Severity is contextual:** requires a pre-existing (usually infinite) approval to
+the address that later gets frozen. It does not let an arbitrary attacker drain an
+arbitrary user — it makes the freeze control less effective than intended and
+removes the holder's ability to self-remediate. Report as MEDIUM with the
+preconditions stated; do not inflate to "anyone drains anyone".
+
+**Drops if:** `_transfer` (or `transferFrom`) also reverts for a frozen
+`msg.sender`, or finite allowances are required (then `_spendAllowance` →
+`_approve` reverts and the spend is blocked).
+
+---
+
 ## Routing summary
 
 | Bug class | Gate | PoC required to report? |
@@ -143,6 +188,7 @@ function test_AdminCanSeizeActiveCollateral() public {
 | BL-02 approval bypass        | code invariant | yes — passing exploit |
 | BL-03 liquidation blocked    | code invariant | yes — passing exploit |
 | BL-04 emergency withdraw     | trust assumption | mechanism PoC + documented assumption |
+| BL-05 ERC20 freeze asymmetry | code invariant | yes — passing exploit (MEDIUM, contextual) |
 
 If a CODE-class finding cannot be made to compile-and-break after the retry
 budget, it is dropped. That is the design, not a failure.
