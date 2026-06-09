@@ -49,7 +49,35 @@ SIGNALS: list[tuple[str, str]] = [
 EXCLUDE_PARTS = ("/interfaces/", "/lib/", "/mocks/", "/test/", "/out/", "/.rwaskill/")
 EXCLUDE_NAME = re.compile(r".*(\.t\.sol|Test.*\.sol|Mock.*\.sol)$")
 
-CONTRACT_RE = re.compile(r"^\s*(abstract\s+)?(contract|library)\s+(\w+)")
+# Captures: kind, name, and the raw inheritance list after `is` (up to the `{`).
+CONTRACT_DECL = re.compile(
+    r"^\s*(?:abstract\s+)?(contract|interface|library)\s+(\w+)(?:\s+is\s+([^{]+))?"
+)
+
+
+def parse_bases(raw: str) -> list[str]:
+    """Parse a Solidity inheritance list (`A, B(args), C`) into base names,
+    splitting on top-level commas and dropping constructor-arg parentheses."""
+    bases = []
+    depth = 0
+    cur = ""
+    for ch in raw or "":
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            bases.append(cur)
+            cur = ""
+        elif depth == 0:
+            cur += ch
+    bases.append(cur)
+    out = []
+    for b in bases:
+        b = b.strip()
+        if b:
+            out.append(b.split()[-1])  # base name is the last token
+    return out
 
 
 def in_scope(p: Path) -> bool:
@@ -88,27 +116,67 @@ def strip_comment(line: str, in_block: bool):
 
 
 def scan_file(path: Path):
-    """Return (hits, contract_names). hits = list of (line_no, signal_desc, text).
-    Only real code is scanned — comments are stripped first."""
-    hits = []
-    contracts = []
+    """Return a list of per-contract records:
+        {name, kind, bases, file, hits: [(line, desc, text), ...]}
+    Hits are attributed to the contract whose body contains them, so signals are
+    tied to a contract (and therefore to the inheritance graph). Comments are
+    stripped before scanning."""
+    records = []
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return hits, contracts
+        return records
     compiled = [(re.compile(rx), desc) for rx, desc in SIGNALS]
     in_block = False
+    depth = 0
+    cur = None
+    opened = False  # has the current contract's opening brace been seen yet
     for i, raw in enumerate(lines, 1):
         code, in_block = strip_comment(raw, in_block)
         if not code.strip():
             continue
-        m = CONTRACT_RE.match(code)
-        if m:
-            contracts.append(m.group(3))
-        for rx, desc in compiled:
-            if rx.search(code):
-                hits.append((i, desc, code.strip()))
-    return hits, contracts
+        if cur is None:
+            m = CONTRACT_DECL.match(code)
+            if m:
+                cur = {
+                    "name": m.group(2),
+                    "kind": m.group(1),
+                    "bases": parse_bases(m.group(3)),
+                    "file": path,
+                    "hits": [],
+                }
+                opened = False
+        if cur is not None:
+            for rx, desc in compiled:
+                if rx.search(code):
+                    cur["hits"].append((i, desc, code.strip()))
+        opens = code.count("{")
+        closes = code.count("}")
+        if cur is not None and not opened and opens > 0:
+            opened = True
+        depth += opens - closes
+        if cur is not None and opened and depth <= 0:
+            records.append(cur)
+            cur = None
+            depth = 0
+            opened = False
+    if cur is not None:  # unterminated (best effort)
+        records.append(cur)
+    return records
+
+
+def transitive_bases(name: str, name_map: dict) -> set:
+    """All ancestor contract names reachable from `name` via inheritance,
+    resolved only among in-scope contracts (lib/OZ bases stop the walk)."""
+    seen = set()
+    stack = list(name_map.get(name, {}).get("bases", []))
+    while stack:
+        b = stack.pop()
+        if b in seen:
+            continue
+        seen.add(b)
+        stack.extend(name_map.get(b, {}).get("bases", []))
+    return seen
 
 
 def main() -> int:
@@ -121,11 +189,24 @@ def main() -> int:
     root = Path(args.target).resolve()
     sol_files = [p for p in root.rglob("*.sol") if in_scope(p)]
 
-    selected = []  # (path, hits, contracts)
+    # Parse every in-scope contract once, then resolve the inheritance graph.
+    records = []
     for p in sorted(sol_files):
-        hits, contracts = scan_file(p)
-        if hits:
-            selected.append((p, hits, contracts))
+        records.extend(scan_file(p))
+    name_map = {r["name"]: r for r in records}
+    seeds = {r["name"] for r in records if r["hits"]}
+
+    # A contract is relevant if it carries compliance signals directly OR
+    # inherits (transitively) from a contract that does. The latter is what
+    # catches a thin child like StablecoinV2 whose freeze logic lives in its
+    # parent — selecting the child without it would hide the real surface.
+    selected = []  # (record, reason)
+    for r in records:
+        inherited = transitive_bases(r["name"], name_map) & seeds
+        if r["hits"]:
+            selected.append((r, "direct compliance signals"))
+        elif inherited:
+            selected.append((r, "inherits compliance logic from " + ", ".join(sorted(inherited))))
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -143,19 +224,36 @@ def main() -> int:
     fsummary = Path(args.intake) / "function-summary.txt"
     fsummary_txt = fsummary.read_text(encoding="utf-8", errors="replace") if fsummary.exists() else ""
 
+    # Unique source files to include, in stable order.
+    selected_files = []
+    for r, _reason in selected:
+        if r["file"] not in selected_files:
+            selected_files.append(r["file"])
+
     parts = []
     parts.append("# RwasKILL slice — blacklist & compliance\n")
     parts.append(
         f"Scanned {len(sol_files)} in-scope `.sol` file(s); "
-        f"{len(selected)} carry compliance signals and are included below.\n"
+        f"{len(selected)} contract(s) across {len(selected_files)} file(s) are "
+        f"in scope for this node (direct signals or inherited compliance logic).\n"
     )
 
-    # Signal index first — the agent's anchor.
+    # Selection rationale — so the inheritance edges are explicit.
+    parts.append("## Selected contracts\n")
+    for r, reason in selected:
+        rel = r["file"].relative_to(root)
+        bases = ", ".join(r["bases"]) if r["bases"] else "—"
+        parts.append(f"- **{r['name']}** (`{rel}`, is: {bases}) — {reason}")
+    parts.append("")
+
+    # Signal index — the agent's anchor, grouped per contract that has hits.
     parts.append("## Signal index\n")
-    for p, hits, contracts in selected:
-        rel = p.relative_to(root)
-        parts.append(f"\n### {rel}  (contracts: {', '.join(contracts) or 'n/a'})")
-        for line_no, desc, text in hits:
+    for r, _reason in selected:
+        if not r["hits"]:
+            continue
+        rel = r["file"].relative_to(root)
+        parts.append(f"\n### {r['name']}  (`{rel}`)")
+        for line_no, desc, text in r["hits"]:
             parts.append(f"- L{line_no}: **{desc}** — `{text}`")
     parts.append("")
 
@@ -164,15 +262,18 @@ def main() -> int:
         parts.append("## Deterministic map (slither function-summary)\n")
         parts.append("```\n" + fsummary_txt.strip() + "\n```\n")
 
-    # Full source of selected contracts.
-    parts.append("## Source (selected contracts only)\n")
-    for p, _hits, _contracts in selected:
-        rel = p.relative_to(root)
-        body = p.read_text(encoding="utf-8", errors="replace")
+    # Full source of every selected file (each once).
+    parts.append("## Source (selected files)\n")
+    for f in selected_files:
+        rel = f.relative_to(root)
+        body = f.read_text(encoding="utf-8", errors="replace")
         parts.append(f"### {rel}\n```solidity\n{body}\n```\n")
 
     out.write_text("\n".join(parts), encoding="utf-8")
-    print(f"[slice] {len(selected)} contract file(s) selected -> {out}")
+    print(
+        f"[slice] {len(selected)} contract(s) / {len(selected_files)} file(s) "
+        f"selected -> {out}"
+    )
     return 0
 
 

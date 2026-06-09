@@ -1,0 +1,6 @@
+[profile.default]
+src = "src"
+test = "test"
+out = "out"
+libs = ["lib"]
+remappings = ["openzeppelin-contracts-upgradeable/=lib/openzeppelin-contracts-upgradeable/"]

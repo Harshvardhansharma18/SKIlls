@@ -97,22 +97,34 @@ bash scripts/intake.sh ./my-protocol .rwaskill
 python3 scripts/slice.py ./my-protocol --out .rwaskill/slice-blacklist.md --intake .rwaskill
 ```
 
-## Worked example
+## Worked examples
 
-[`examples/blacklist-trap/`](examples/blacklist-trap/) is a self-contained Foundry
-project that demonstrates the verify-and-discriminate core:
+**[`examples/blacklist-trap/`](examples/blacklist-trap/)** — a self-contained,
+dependency-free Foundry project that demonstrates the verify-and-discriminate
+core:
 
 ```bash
-cd examples/blacklist-trap
-forge test -vv
+cd examples/blacklist-trap && forge test -vv
 ```
 
 - `VulnerableRWANFT` has the BL-01 trap → the exploit PoC **passes** (confirmed).
 - `FixedRWANFT` is the patched version → the same exploit **does not reproduce**,
   so against it the finding would be dropped.
 
-The PoCs use an inline cheatcode interface, so the example runs with a bare
-`forge test` and no `forge install`.
+The PoCs use an inline cheatcode interface, so this runs with a bare `forge test`
+and no `forge install`.
+
+**[`examples/fdusd/`](examples/fdusd/)** — the **real, deployed** FDUSD stablecoin
+implementation from BNB Smart Chain (verified source from Sourcify). RwasKILL
+finds and proves a compliance-logic flaw (BL-05: freeze gates `_approve` but not
+the `_transfer` caller) on live code:
+
+```bash
+cd examples/fdusd && forge test --match-contract RwasKILL_FreezeBypass -vv
+```
+
+See its [README](examples/fdusd/README.md) for provenance and an honest severity
+discussion. This example also exercises inheritance-aware slicing.
 
 ## A note on scope and trust
 
