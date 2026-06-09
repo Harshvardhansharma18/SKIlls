@@ -1,45 +1,45 @@
 ---
 name: RwasKILL
-description: Security auditor for Real World Asset (RWA) protocols, focused on blacklist and compliance logic. Triggers on "RwasKILL", "audit rwa", "check rwa contract", "rwa security review". Instead of asserting vulnerabilities from reading code, it maps the contract with Slither, then writes a Foundry proof-of-concept test for each suspected bug and runs it — a finding is only reported if its PoC compiles and breaks the invariant. Detection patterns are drawn from 1,947 real audit findings.
+description: Security auditor for Real World Asset (RWA) protocols, focused on blacklist and compliance logic. Triggers on "RwasKILL", "audit rwa", "check rwa contract", "rwa security review". Detection is deterministic — Slither-backed detectors (BL-01..BL-05) flag structural compliance flaws and ALWAYS surface them. An optional proof-of-concept layer then tries to confirm exploitability and only raises or lowers a finding's confidence; it never discards a finding. Patterns drawn from 1,947 real audit findings.
 ---
 
-# RwasKILL — RWA Compliance Auditor (verify-by-PoC)
+# RwasKILL — RWA Compliance Auditor (detect-first, confirm-optional)
 
-RwasKILL audits RWA smart contracts for **blacklist and compliance** flaws — the
-class of bug most specific to RWA systems and most poorly served by generic
-tools. It does not report a vulnerability because the model "sees" one. It writes
-a Foundry test that tries to exploit the suspected bug and **runs it**. Only
-findings whose PoC compiles and breaks an invariant are reported. Everything else
-is dropped. That is what removes false positives.
+RwasKILL finds blacklist & compliance flaws in RWA contracts. Its design follows
+one rule learned the hard way:
 
-> Scope note: this is the blacklist/compliance node. Other RWA failure modes
-> (oracle/valuation, veToken accounting, withdrawal flows…) are documented in
-> `references/knowledge-base.md` but are **not** audited here yet. Say so if the
-> user asks about them — don't pretend to cover them.
+> **Detection is deterministic and authoritative. A proof-of-concept only adjusts
+> confidence — it never drops a finding.**
+
+Earlier versions gated findings on a passing Foundry PoC and silently dropped
+anything whose harness failed to compile. In an audit that is a false-negative
+factory: a missing PoC was indistinguishable from "no bug", which tells the
+auditor to look away from real bugs. This version fixes that. Structural
+compliance flaws are flagged by Slither-backed detectors that analyze the IR/CFG
+— instantly, for free, with no LLM in the detection path. The optional PoC layer
+is *confirmation*, not a filter.
 
 `$SKILL_DIR` = the directory containing this SKILL.md file.
 
 ## Pipeline
 
 ```
-intake   → forge build + Slither (deterministic facts, not guesses)
-slice    → keep only contracts with compliance signals; drop the rest
-triage   → match slice against SK-01 bug classes (BL-01..BL-04)
-generate → write a Foundry PoC for each CODE-class candidate
-verify   → forge test; PASS = CONFIRMED, FAIL/no-compile = retry then DROP
-route    → TRUST-class findings get an assumption note, not a PoC verdict
-report   → only PoC-backed findings + documented trust assumptions
+intake   → forge build + Slither facts
+detect   → deterministic detectors (BL-01..BL-05) → findings, ALWAYS surfaced
+context  → rank attention + pull in callers/proxies/registries (never removes access)
+confirm  → optional PoC per finding; fork-first; updates confidence only
+report   → every finding, grouped by confidence; deterministic evidence always shown
 ```
 
 ## Mode Selection
 
 - **Default** (no arguments): audit the project rooted at the current directory.
-- **`$path`**: a project dir or specific contract file(s) to audit.
-- **`--report`**: also write the final report to `rwaskill-report.md` in cwd.
+- **`$path`**: a project root or specific contract file(s).
+- **`--report`**: also write the report to `rwaskill-report.md` in cwd.
+- **`--confirm`**: attempt the optional PoC confirmation layer (off by default —
+  it costs time and tokens; detection alone is complete for structural flaws).
 
 ## Banner
-
-Print this exactly before doing anything else:
 
 ```
 ██████╗ ██╗    ██╗ █████╗ ███████╗    ██╗  ██╗██╗██╗     ██╗
@@ -49,142 +49,132 @@ Print this exactly before doing anything else:
 ██║  ██║╚███╔███╔╝██║  ██║███████║    ██║  ██╗██║███████╗███████╗
 ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚══════╝    ╚═╝  ╚═╝╚═╝╚══════╝╚══════╝
 
-  RWA Compliance Auditor  |  verify-by-PoC  |  node: blacklist & compliance
+  RWA Compliance Auditor  |  detect-first  |  PoC confirms, never drops
 ```
 
 ---
 
-## Step 1 — Intake (deterministic facts)
-
-Run the intake script against the target. Default OUT dir is `.rwaskill/` in cwd.
+## Step 1 — Intake
 
 ```bash
 bash "$SKILL_DIR/scripts/intake.sh" {TARGET_DIR} .rwaskill
 ```
 
-Read `.rwaskill/intake-summary.txt`. Note whether `forge build` succeeded — if it
-failed, the audit can still proceed on the slice, but PoCs may need a scratch
-harness (see Step 4). Do not stop on a partial intake.
+Read `.rwaskill/intake-summary.txt`. A partial build does not stop the audit —
+the detectors run on whatever Slither can analyze, and detection failures are
+reported as gaps, never hidden.
 
-## Step 2 — Slice (scope reduction)
+## Step 2 — Detect (authoritative, deterministic)
 
 ```bash
-python3 "$SKILL_DIR/scripts/slice.py" {TARGET_DIR} --out .rwaskill/slice-blacklist.md --intake .rwaskill
+python3 "$SKILL_DIR/detectors/blacklist_detectors.py" {TARGET_DIR} --json .rwaskill/findings.json
 ```
 
-- Exit 2 = no compliance signals found. Tell the user there is nothing for the
-  blacklist node to audit, and stop. Do not invent findings.
-- Otherwise Read `.rwaskill/slice-blacklist.md`. This is your working set: the
-  signal index, the Slither function-summary map, and the selected contract
-  source. **Reason only over this slice** — do not pull in unrelated contracts.
+Read `.rwaskill/findings.json`. **Every entry is a finding and will appear in the
+report.** Each has an `id` (BL-01..BL-05), `confidence`, `class` (CODE / TRUST /
+REVIEW), `location`, and deterministic `evidence`. You do not get to drop these.
 
-## Step 3 — Triage (match bug classes)
+If Slither could not analyze the target at all (hard error), say so plainly and
+report it as a coverage gap — "detection did not run" is itself a finding the
+auditor must know, not a silent pass.
 
-Read `$SKILL_DIR/references/knowledge-base.md` (section SK-01) and
-`$SKILL_DIR/references/poc-patterns-blacklist.md`.
+## Step 3 — Context (rank attention; never remove access)
 
-For each contract in the slice, check the BL-01..BL-04 preconditions against the
-real code. Produce a short candidate list — for each: bug class, the exact
-file:line that triggers it, CODE vs TRUST, and the invariant a PoC must break.
-Do not report anything yet. A candidate is a hypothesis, not a finding.
+Optionally run the slicer to focus reading:
 
-## Step 4 — Generate & Verify (the loop)
-
-For every **CODE-class** candidate, write and run a PoC. This is the core of the
-skill — be rigorous, not optimistic.
-
-**Harness location:**
-- If the target is a Foundry project that builds, write the test into its
-  `test/` dir as `RwasKILL_<Bug>.t.sol` and run `forge test --match-path`.
-- If it is not a Foundry project, or it does not build, create a scratch project:
-  ```bash
-  D=$(mktemp -d /tmp/rwaskill-poc-XXXXXX); cd "$D"; forge init --no-git --no-commit . >/dev/null
-  ```
-  Copy in (or flatten) the contract(s) under `src/`, fix the pragma/imports
-  minimally, and write the PoC under `test/`.
-
-**Write the PoC** following `poc-patterns-blacklist.md`: name it `test_<Bug>`, use
-the inline `Vm` cheatcode interface (or forge-std if the target already uses it),
-and make the test **pass only when the exploit succeeds**.
-
-**Run it:**
 ```bash
-forge test --match-test {test_name} -vv
+python3 "$SKILL_DIR/scripts/slice.py" {TARGET_DIR} --out .rwaskill/slice.md --intake .rwaskill
 ```
 
-**Verdict:**
-- Compiles AND test passes → **CONFIRMED**. Keep the PoC; cite the result.
-- Compiles AND test fails → the bug is absent. **DROP** it (note why).
-- Does not compile → fix harness/import/setup issues and retry.
+Treat the slice as a **starting point, not a boundary.** Compliance bugs often
+turn on contracts the slice doesn't surface — proxies, access-control registries,
+routing/delegation contracts that carry no compliance keywords. You may and
+should Read any file in the repo. Use the Slither call graph in
+`.rwaskill/function-summary.txt` to follow callers and callees of each flagged
+function. Never conclude "out of scope" because a file wasn't in the slice.
 
-**Retry budget: 3 attempts per candidate.** Retries are for *harness* problems
-(imports, mocks, setUp, cheatcode signatures) — not for bending the test until it
-passes. If after 3 attempts it still won't compile, DROP it as "unverifiable in
-budget" and say so honestly. Never report a CODE-class finding without a passing
-PoC.
+## Step 4 — Confirm (optional; only with `--confirm`; never gates)
 
-For every **TRUST-class** candidate (e.g. BL-04 emergency withdraw): do not force
-a CONFIRMED/DROP verdict. Optionally write a mechanism PoC, but report it as a
-centralization/trust assumption with the assumption stated explicitly.
+For each finding, you may attempt a PoC to move it from DETECTED to CONFIRMED.
+This is additive. Rules:
+
+1. **Fork-first for deployed code.** If the target is (or maps to) a deployed
+   address, write a fork test (`vm.createSelectFork`) against real on-chain
+   state. This sidesteps the hardest, most failure-prone part — reconstructing
+   complex `setUp()` for proxies, multisigs, and oracle dependencies — and proves
+   exploitability against reality rather than a mock.
+
+2. **Realistic preconditions only.** The exploit actor must be as privileged as a
+   real attacker would be — no `vm.prank(admin)` standing in for an unprivileged
+   user, no impossible initial state. A PoC that "succeeds" via privilege the
+   attacker wouldn't have proves nothing; record it as NOT a confirmation.
+
+3. **Outcome updates confidence — it never deletes the finding:**
+   - PoC passes with realistic preconditions → **CONFIRMED** (confidence ↑).
+   - PoC won't compile / state can't be built within a small retry budget →
+     **UNCONFIRMED**: keep the finding, attach the failed harness and the exact
+     compiler/setup error, leave confidence unchanged. A failed PoC is a TODO for
+     the human, not a verdict on the bug.
+   - PoC demonstrates the invariant holds → **REFUTED**: keep the finding at LOW
+     confidence with the refuting test, so the human can check the reasoning.
+
+4. **Conceptual dead-ends:** if the test architecture is fundamentally wrong
+   (e.g. trying to reach an internal function no external caller can hit), stop
+   retrying and mark UNCONFIRMED with that reason. Don't loop on syntax.
 
 ## Step 5 — Report
 
-Only include CONFIRMED (PoC-backed) findings and documented TRUST assumptions.
+Every detected finding appears. Group by confidence; never omit one because a PoC
+was missing or failed.
 
 ```
 ════════════════════════════════════════════════════════════
   RWASKILL REPORT — blacklist & compliance
   Protocol: {name}
-  Contracts in slice: {N}
-  Confirmed (PoC-backed): {N}   Trust assumptions: {N}   Dropped: {N}
+  Detected: {N}   Confirmed: {N}   Unconfirmed: {N}   Trust/Review: {N}
+  Detection coverage: {ok | partial — Slither could not analyze X}
 ════════════════════════════════════════════════════════════
 
-## [BL-0X] {Title}   — CONFIRMED
-**Severity:** HIGH|MEDIUM|LOW   **Class:** CODE   **Skill:** SK-01
+## [BL-0X] {Title}   — {CONFIRMED | DETECTED | UNCONFIRMED | REFUTED}
+**Severity:** … | **Confidence:** … | **Class:** CODE/TRUST/REVIEW
+**Location:** `{file}:{line}`  ({Contract}.{function})
 
-**Root cause**
-{1 sentence — the exact code mistake} — `{file}:{line}`
+**Evidence (deterministic)**
+{the detector's structural evidence — always present}
 
-**Invariant broken**
-{the property the PoC violates}
+**Impact / exploit**
+{what an attacker achieves, with realistic preconditions}
 
-**Proof of concept**
-`{path to the .t.sol}` — `forge test --match-test {name}` → PASS
-```solidity
-{the test body, or the key lines}
-```
-
-**Exploit**
-1. {step} … N. Impact: {stolen/locked/…}
+**PoC status**  (only if --confirm was run)
+{CONFIRMED: path + `forge test` result | UNCONFIRMED: why, + failed harness +
+compiler error | REFUTED: the test showing the invariant holds | not attempted}
 
 **Mitigation**
 {concrete fix, ideally a diff}
 
 ---
-
-## Trust assumptions (not invariant bugs)
-## [BL-04] {Title} — TRUST
-{mechanism + the assumption users must accept + recommended control}
-
-## Dropped candidates (verification failed)
-{bug class — why the PoC did not confirm: invariant held / unverifiable in budget}
+[repeat for every finding]
 ════════════════════════════════════════════════════════════
 ```
 
-If `--report` is set, also write this to `rwaskill-report.md` in cwd.
+If `--report` is set, also write this to `rwaskill-report.md`.
 
 ---
 
-## Principles (keep these honest)
+## Principles (the corrected design)
 
-1. **No PoC, no CODE finding.** If you cannot make a test compile and break the
-   invariant, you do not have a confirmed bug. Report it as dropped.
-2. **A passing PoC proves the harness, not the deployment.** If you mocked away
-   the contract under test, or assumed an unrealistic setup, say so — the proof
-   is only as good as the harness.
-3. **Trust ≠ bug.** An admin doing what the code lets the admin do is a
-   centralization assumption, not an invariant break. Route it accordingly.
-4. **Stay in the slice.** Cross-contract reasoning is fine when both contracts
-   are in the slice; pulling in unrelated state is how hallucinations start.
-5. **Scope honesty.** This node covers blacklist & compliance only. Don't imply
-   broader coverage than was run.
+1. **Detection never silently drops.** Static analysis is complete for structural
+   flaws; every match surfaces. A missing or failed PoC is reported as such, not
+   hidden.
+2. **Static analysis detects; the PoC confirms.** The LLM is not in the detection
+   path. It is used to build confirmation harnesses and to reason about
+   reachability — where its judgment helps and its failures are visible.
+3. **Slicing ranks attention; it never blinds.** You can read the whole repo.
+   Follow proxies, registries, and delegation paths the slice doesn't list.
+4. **An unrealistic PoC is not a confirmation.** Impossible preconditions or
+   borrowed privilege prove nothing. Validate the attacker model.
+5. **Cost honesty.** Detection is free and instant. PoC confirmation is opt-in
+   (`--confirm`) and only worth it where exploitability is genuinely in doubt or a
+   live-fork demonstration adds value — not for re-proving a textbook BL-01.
+6. **Scope honesty.** This node covers blacklist & compliance only. Say so; don't
+   imply broader coverage than was run.

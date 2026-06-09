@@ -1,17 +1,25 @@
 # RwasKILL
 
-A security-audit skill for Real World Asset (RWA) protocols that **proves its
-findings instead of asserting them**. It runs as a [Claude Code](https://claude.com/claude-code)
-skill: rather than reading Solidity and reporting what looks wrong, it maps the
-contract with [Slither](https://github.com/crytic/slither), writes a
-[Foundry](https://book.getfoundry.sh/) proof-of-concept test for each suspected
-bug, and runs it. A finding is reported only if its PoC compiles and breaks an
-invariant. Everything else is dropped.
+A security-audit skill for Real World Asset (RWA) protocols. It runs as a
+[Claude Code](https://claude.com/claude-code) skill and finds blacklist &
+compliance flaws using **deterministic detection** with an **optional**
+proof-of-concept confirmation layer.
 
-That design is deliberate. An LLM saying "this is reentrant" is an opinion; a
-test that drains the contract is evidence you can run yourself. Moving the model
-from *reviewer* to *PoC generator* is what removes the false positives that make
-most LLM auditors unusable.
+The design follows one rule: **detection is deterministic and authoritative; a
+PoC only adjusts confidence — it never drops a finding.** Structural compliance
+flaws (BL-01..BL-05) are flagged by [Slither](https://github.com/crytic/slither)-backed
+detectors that analyze the IR and control-flow graph — instantly, for free, with
+no LLM in the detection path. An optional [Foundry](https://book.getfoundry.sh/)
+PoC layer then *confirms exploitability* on findings where it's in doubt, raising
+or lowering confidence without ever discarding the finding.
+
+> **Why not gate findings on a passing PoC?** An earlier version did, and silently
+> dropped anything whose harness failed to compile. In an audit that's a
+> false-negative factory — a missing PoC reads identically to "no bug found",
+> which tells the auditor to look away from real bugs. Structural flaws are a
+> property of the code's *shape*, so they're detected deterministically; the LLM
+> is used only where its judgment helps (building confirmation harnesses,
+> reasoning about reachability) and where its failures are visible, not silent.
 
 ## Current scope
 
@@ -29,30 +37,32 @@ skill says so rather than implying broader coverage.
 ## How it works
 
 ```
-intake   → forge build + Slither            deterministic facts, not guesses
-slice    → keep only compliance-bearing contracts; drop the rest
-triage   → match the slice against bug classes BL-01..BL-04
-generate → write a Foundry PoC for each code-class candidate
-verify   → forge test  →  PASS = confirmed,  FAIL/no-compile = retry, then drop
-route    → trust/centralization findings get an assumption note, not a PoC verdict
-report   → only PoC-backed findings + documented trust assumptions
+intake   → forge build + Slither facts
+detect   → deterministic detectors (BL-01..BL-05) → findings, ALWAYS surfaced
+context  → rank attention + follow callers/proxies/registries (never removes access)
+confirm  → optional PoC per finding; fork-first; updates confidence only
+report   → every finding, grouped by confidence; deterministic evidence always shown
 ```
 
-Two design choices do most of the work:
+Three design choices do the work:
 
-- **Verify, don't assert.** Each suspected code bug must produce a Foundry test
-  named `test_<Bug>` that *passes only when the exploit succeeds*. No passing
-  test, no reported finding. There's a fixed retry budget for fixing harness
-  problems — not for bending a test until it's green.
-- **Slice, don't dump.** Feeding a whole repo to the model contaminates its
-  context with unrelated state and invites hallucination. `slice.py` selects only
-  the contracts that carry compliance signals and bundles them with a Slither
-  function map, so the agent reasons over real, relevant code.
+- **Detect deterministically.** `detectors/blacklist_detectors.py` analyzes
+  Slither's IR/CFG — e.g. BL-01 is found by checking that a `setApprovalForAll`
+  blacklist guard is *not* control-dependent on the `approved` bool, so it fires
+  on revoke too. No LLM, no compile loop, no API cost, and a structurally-present
+  flaw is never missed because a harness failed.
+- **Confirm, don't gate.** A PoC can move a finding to CONFIRMED, but a PoC that
+  won't compile leaves it UNCONFIRMED with the error attached — the finding still
+  appears. Confirmation prefers **fork tests** against live state, which sidestep
+  the brittle `setUp()` reconstruction that breaks naive PoC generators.
+- **Rank attention, don't blind.** The slicer focuses reading, but it's a starting
+  point, not a boundary — the audit follows proxies, registries, and delegation
+  paths that carry no compliance keywords.
 
-Code-class bugs (a missing `approved == true` check, a delegation bypass) must be
-proven by PoC. Trust-class findings (an admin emergency-withdraw on active
-collateral) aren't invariant breaks — the admin is *allowed* to do that — so they
-are routed to a documented trust assumption instead of a pass/fail verdict.
+Trust-class findings (an admin emergency-withdraw on active collateral) are
+labeled as centralization assumptions rather than exploitable bugs; review-class
+findings (cross-contract liquidation dependencies) are flagged for manual
+follow-up. Both still surface.
 
 ## What this node detects
 
@@ -63,6 +73,8 @@ are routed to a documented trust assumption instead of a pass/fail verdict.
 - **BL-03** Compliance-coupled liquidation blocking — a paused/blacklisting
   collateral contract makes `liquidate` revert permanently
 - **BL-04** Emergency withdrawal on active collateral *(trust-class)*
+- **BL-05** ERC20 freeze asymmetry — freeze gates `_approve` but not the
+  `transferFrom` caller path (revoke trap + infinite-allowance bypass)
 
 See [`references/poc-patterns-blacklist.md`](references/poc-patterns-blacklist.md)
 for the exploit precondition, broken invariant, and PoC skeleton for each.
@@ -88,13 +100,19 @@ The skill is available the next time you start Claude Code.
 /RwasKILL                       # audit the project in the current directory
 /RwasKILL contracts/RWA.sol     # audit specific contract(s)
 /RwasKILL --report              # also write rwaskill-report.md
+/RwasKILL --confirm             # also attempt the optional PoC confirmation layer
 ```
 
-The scripts can also be run directly, outside the skill:
+The deterministic detector is a standalone script — no LLM, no API cost — and can
+run on its own or in CI:
 
 ```bash
+# authoritative detection (always surfaces every structural finding)
+python3 detectors/blacklist_detectors.py ./my-protocol --json findings.json
+
+# supporting context
 bash scripts/intake.sh ./my-protocol .rwaskill
-python3 scripts/slice.py ./my-protocol --out .rwaskill/slice-blacklist.md --intake .rwaskill
+python3 scripts/slice.py ./my-protocol --out .rwaskill/slice.md --intake .rwaskill
 ```
 
 ## Worked examples
