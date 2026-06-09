@@ -1,50 +1,80 @@
 # RwasKILL
 
-A security-audit skill for Real World Asset (RWA) protocols. It runs as a [Claude Code](https://claude.com/claude-code) skill and reviews Solidity contracts for the kinds of bugs that are specific to RWA systems rather than the generic checklist you get from a linter.
+A security-audit skill for Real World Asset (RWA) protocols that **proves its
+findings instead of asserting them**. It runs as a [Claude Code](https://claude.com/claude-code)
+skill: rather than reading Solidity and reporting what looks wrong, it maps the
+contract with [Slither](https://github.com/crytic/slither), writes a
+[Foundry](https://book.getfoundry.sh/) proof-of-concept test for each suspected
+bug, and runs it. A finding is reported only if its PoC compiles and breaks an
+invariant. Everything else is dropped.
 
-The detection patterns come from a knowledge base built out of 1,947 real audit findings across RWA, RWA lending, NFT lending, liquid staking, CDP, yield, cross-chain, and bridge protocols — the recurring mistakes that compliance logic, off-chain valuation, and NFT collateral tend to introduce.
+That design is deliberate. An LLM saying "this is reentrant" is an opinion; a
+test that drains the contract is evidence you can run yourself. Moving the model
+from *reviewer* to *PoC generator* is what removes the false positives that make
+most LLM auditors unusable.
 
-## Why a dedicated RWA auditor
+## Current scope
 
-RWA protocols fail in ways general-purpose tools miss. Compliance blacklists can trap users instead of just gating them. Loan valuations often come from an off-chain signer with no on-chain sanity check. NFT collateral drags in every failure mode of the contract it points at. veToken accounting quietly inflates supply across epoch boundaries. RwasKILL is built around those patterns specifically.
+RwasKILL focuses on a single failure mode: **blacklist & compliance logic** — the
+class of bug most specific to RWA systems (inescapable blacklists, approval-
+delegation theft, compliance-coupled liquidation blocking) and the one generic
+tools handle worst. The detection patterns come from a knowledge base built out
+of 1,947 real audit findings.
+
+Other RWA failure modes (oracle/valuation, veToken accounting, withdrawal flows,
+precision) are documented in [`references/knowledge-base.md`](references/knowledge-base.md)
+and are the roadmap for additional nodes — they are **not** audited yet. The
+skill says so rather than implying broader coverage.
 
 ## How it works
 
-Rather than one pass over the code, RwasKILL splits the review across eight focused agents that run in parallel, each carrying the slice of the knowledge base relevant to its area:
+```
+intake   → forge build + Slither            deterministic facts, not guesses
+slice    → keep only compliance-bearing contracts; drop the rest
+triage   → match the slice against bug classes BL-01..BL-04
+generate → write a Foundry PoC for each code-class candidate
+verify   → forge test  →  PASS = confirmed,  FAIL/no-compile = retry, then drop
+route    → trust/centralization findings get an assumption note, not a PoC verdict
+report   → only PoC-backed findings + documented trust assumptions
+```
 
-| Agent | Focus |
-|-------|-------|
-| 1 | Blacklist & compliance logic |
-| 2 | Oracle & valuation risk |
-| 3 | State accounting & withdrawal flows |
-| 4 | Voting escrow & token inflation |
-| 5 | Non-standard token accounting & DoS |
-| 6 | Precision & rounding |
-| 7 | Access control & admin risk |
-| 8 | Cross-contract interaction & reentrancy |
+Two design choices do most of the work:
 
-Their findings are then deduplicated, run through reachability and false-positive gates, and merged into a single report. Anything that can't be backed by a concrete exploit path is demoted to a lead for manual review rather than reported as a confirmed bug.
+- **Verify, don't assert.** Each suspected code bug must produce a Foundry test
+  named `test_<Bug>` that *passes only when the exploit succeeds*. No passing
+  test, no reported finding. There's a fixed retry budget for fixing harness
+  problems — not for bending a test until it's green.
+- **Slice, don't dump.** Feeding a whole repo to the model contaminates its
+  context with unrelated state and invites hallucination. `slice.py` selects only
+  the contracts that carry compliance signals and bundles them with a Slither
+  function map, so the agent reasons over real, relevant code.
 
-## What it looks for
+Code-class bugs (a missing `approved == true` check, a delegation bypass) must be
+proven by PoC. Trust-class findings (an admin emergency-withdraw on active
+collateral) aren't invariant breaks — the admin is *allowed* to do that — so they
+are routed to a documented trust assumption instead of a pass/fail verdict.
 
-- Inescapable blacklists and delegated-approval theft
-- Off-chain signer valuation with no on-chain LTV enforcement
-- Time-based-only liquidation with no health-factor path
-- Unbounded-array DoS in claim and reward functions
-- Two-step withdrawals with missing fallback state assignment
-- Self-cancelling accounting (add-then-subtract no-ops)
-- Cumulative-vs-delta reward confusion that inflates payouts
-- Claim / merge / reclaim drains on veToken revenue handlers
-- Unlimited governance-token minting via `poke` / `merge` / `reset`
-- Missing BPS division leading to large-scale token inflation
-- Epoch `<=` boundary off-by-one errors in distribution loops
-- Cross-contract liquidation blocking from pause/blacklist coupling
-- Flash-loan voting-power manipulation
-- Admin emergency functions acting on active collateral
+## What this node detects
+
+- **BL-01** Inescapable blacklist — `setApprovalForAll` blocks revoke as well as
+  grant, trapping the victim's approval
+- **BL-02** Approval-delegation bypass — `approve()` doesn't check a blacklisted
+  `msg.sender`, so the blacklist is cosmetic
+- **BL-03** Compliance-coupled liquidation blocking — a paused/blacklisting
+  collateral contract makes `liquidate` revert permanently
+- **BL-04** Emergency withdrawal on active collateral *(trust-class)*
+
+See [`references/poc-patterns-blacklist.md`](references/poc-patterns-blacklist.md)
+for the exploit precondition, broken invariant, and PoC skeleton for each.
+
+## Requirements
+
+- [Foundry](https://book.getfoundry.sh/) (`forge`, `cast`)
+- [Slither](https://github.com/crytic/slither) (`pip install slither-analyzer`)
+- A Solidity compiler reachable by Foundry/Slither (e.g. via `solc-select`)
+- Python 3.10+
 
 ## Installation
-
-Copy this folder into your Claude Code skills directory:
 
 ```bash
 cp -r RwasKILL ~/.claude/skills/RwasKILL
@@ -54,35 +84,44 @@ The skill is available the next time you start Claude Code.
 
 ## Usage
 
-Scan every contract under the current directory:
-
 ```
-/RwasKILL
-```
-
-Scan specific files — pass the collateral token and the lending contract together so cross-contract bugs are visible:
-
-```
-/RwasKILL contracts/RWA.sol contracts/PawnShop.sol
+/RwasKILL                       # audit the project in the current directory
+/RwasKILL contracts/RWA.sol     # audit specific contract(s)
+/RwasKILL --report              # also write rwaskill-report.md
 ```
 
-Write the findings to `rwaskill-report.md` as well as printing them:
+The scripts can also be run directly, outside the skill:
 
+```bash
+bash scripts/intake.sh ./my-protocol .rwaskill
+python3 scripts/slice.py ./my-protocol --out .rwaskill/slice-blacklist.md --intake .rwaskill
 ```
-/RwasKILL --report
+
+## Worked example
+
+[`examples/blacklist-trap/`](examples/blacklist-trap/) is a self-contained Foundry
+project that demonstrates the verify-and-discriminate core:
+
+```bash
+cd examples/blacklist-trap
+forge test -vv
 ```
 
-By default the scan skips `interfaces/`, `lib/`, `mocks/`, `test/`, and `*.t.sol` / `*Test*.sol` / `*Mock*.sol` files.
+- `VulnerableRWANFT` has the BL-01 trap → the exploit PoC **passes** (confirmed).
+- `FixedRWANFT` is the patched version → the same exploit **does not reproduce**,
+  so against it the finding would be dropped.
 
-## Tips
+The PoCs use an inline cheatcode interface, so the example runs with a bare
+`forge test` and no `forge install`.
 
-- Point it at the collateral token and the lending/pawn contract at the same time — the most serious bugs usually live in the interaction between them.
-- For veToken systems, include the full set: `Voter.sol`, `VotingEscrow.sol`, `RevenueHandler.sol`, and the reward/flux token.
-- Use `--report` when you want a file to attach to an audit or hand back to the dev team.
+## A note on scope and trust
 
-## A note on scope
-
-RwasKILL is an assistant for security review, not a substitute for one. It's good at surfacing known RWA failure patterns quickly and explaining the exploit path, but it can miss novel or deeply protocol-specific issues. Treat its output as a strong starting point and confirm anything material yourself.
+RwasKILL is an assistant for security review, not a replacement for one. A
+passing PoC proves the bug under the harness that was written — a bad mock or an
+unrealistic setup can prove something that can't happen on the real deployment,
+or miss something that can. The skill is built to be honest about this: it
+reports what it could prove, documents trust assumptions separately, and lists
+what it dropped and why. Confirm anything material yourself.
 
 ## License
 

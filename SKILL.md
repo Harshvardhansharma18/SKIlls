@@ -1,21 +1,41 @@
 ---
 name: RwasKILL
-description: Security auditor for Real World Asset (RWA) protocols. Triggers on "RwasKILL", "audit rwa", "check rwa contract", "rwa security review". Focuses on the failure modes that are specific to RWA systems — blacklist and compliance logic, off-chain oracle and signer trust, NFT-as-collateral liquidation, veToken accounting and inflation, and cross-contract liquidation blocking. The detection patterns are drawn from 1,947 real audit findings.
+description: Security auditor for Real World Asset (RWA) protocols, focused on blacklist and compliance logic. Triggers on "RwasKILL", "audit rwa", "check rwa contract", "rwa security review". Instead of asserting vulnerabilities from reading code, it maps the contract with Slither, then writes a Foundry proof-of-concept test for each suspected bug and runs it — a finding is only reported if its PoC compiles and breaks the invariant. Detection patterns are drawn from 1,947 real audit findings.
 ---
 
-# RwasKILL — RWA Protocol Security Auditor
+# RwasKILL — RWA Compliance Auditor (verify-by-PoC)
 
-RwasKILL orchestrates a parallel security review of RWA smart contracts. It splits the work across eight focused agents, each carrying its own slice of a vulnerability knowledge base built from 1,947 real audit findings, then deduplicates and validates their results into a single report.
+RwasKILL audits RWA smart contracts for **blacklist and compliance** flaws — the
+class of bug most specific to RWA systems and most poorly served by generic
+tools. It does not report a vulnerability because the model "sees" one. It writes
+a Foundry test that tries to exploit the suspected bug and **runs it**. Only
+findings whose PoC compiles and breaks an invariant are reported. Everything else
+is dropped. That is what removes false positives.
+
+> Scope note: this is the blacklist/compliance node. Other RWA failure modes
+> (oracle/valuation, veToken accounting, withdrawal flows…) are documented in
+> `references/knowledge-base.md` but are **not** audited here yet. Say so if the
+> user asks about them — don't pretend to cover them.
 
 `$SKILL_DIR` = the directory containing this SKILL.md file.
 
+## Pipeline
+
+```
+intake   → forge build + Slither (deterministic facts, not guesses)
+slice    → keep only contracts with compliance signals; drop the rest
+triage   → match slice against SK-01 bug classes (BL-01..BL-04)
+generate → write a Foundry PoC for each CODE-class candidate
+verify   → forge test; PASS = CONFIRMED, FAIL/no-compile = retry then DROP
+route    → TRUST-class findings get an assumption note, not a PoC verdict
+report   → only PoC-backed findings + documented trust assumptions
+```
+
 ## Mode Selection
 
-**Exclude pattern:** skip `interfaces/`, `lib/`, `mocks/`, `test/`, `*.t.sol`, `*Test*.sol`, `*Mock*.sol`.
-
-- **Default** (no arguments): scan every `.sol` file under the current directory, applying the exclude pattern.
-- **`$filename ...`**: scan only the file(s) named.
-- **`--report`**: also write the final findings to `rwaskill-report.md` in the current directory.
+- **Default** (no arguments): audit the project rooted at the current directory.
+- **`$path`**: a project dir or specific contract file(s) to audit.
+- **`--report`**: also write the final report to `rwaskill-report.md` in cwd.
 
 ## Banner
 
@@ -29,212 +49,142 @@ Print this exactly before doing anything else:
 ██║  ██║╚███╔███╔╝██║  ██║███████║    ██║  ██╗██║███████╗███████╗
 ╚═╝  ╚═╝ ╚══╝╚══╝ ╚═╝  ╚═╝╚══════╝    ╚═╝  ╚═╝╚═╝╚══════╝╚══════╝
 
-  RWA Protocol Security Auditor  |  1,947 findings  |  8 agents  |  12 edge cases
+  RWA Compliance Auditor  |  verify-by-PoC  |  node: blacklist & compliance
 ```
 
 ---
 
-## Turn 1 — Discover
+## Step 1 — Intake (deterministic facts)
 
-Print the banner, then in ONE parallel message:
+Run the intake script against the target. Default OUT dir is `.rwaskill/` in cwd.
 
-a. Bash `find` for in-scope `.sol` files per the selected mode:
-   ```bash
-   find . -name "*.sol" \
-     ! -path "*/interfaces/*" ! -path "*/lib/*" ! -path "*/mocks/*" ! -path "*/test/*" \
-     ! -name "*.t.sol" ! -name "*Test*.sol" ! -name "*Mock*.sol" \
-     2>/dev/null | sort
-   ```
-
-b. Read `$SKILL_DIR/references/knowledge-base.md` — the RWA vulnerability knowledge base
-
-c. ToolSearch `select:Agent`
-
-d. Read the local `$SKILL_DIR/VERSION` file
-
-e. Bash `mktemp -d /tmp/rwaskill-XXXXXX` → store as `{bundle_dir}`
-
----
-
-## Turn 2 — Prepare Bundles
-
-In ONE parallel message, build all source bundles:
-
-1. **source.md** — every in-scope `.sol` file, each prefixed with `### {path}` and wrapped in a fenced code block.
-
-2. **agent bundles** = source.md content + the agent-specific knowledge sections from the knowledge base:
-
-| Bundle | Agent Focus | Knowledge Sections to Append |
-|--------|-------------|------------------------------|
-| `agent-1-bundle.md` | Blacklist & Compliance Logic | SK-01, H-01, H-10, EC-01, EC-02, EC-03 |
-| `agent-2-bundle.md` | Oracle & Valuation Risk | SK-02, H-02, EC-09 |
-| `agent-3-bundle.md` | State Accounting & Withdrawal Flows | SK-04, H-06, H-07, H-08 |
-| `agent-4-bundle.md` | Voting Escrow & Token Inflation | SK-05, H-04, H-05, H-09, EC-04, EC-05, EC-06, EC-07, EC-08, EC-11 |
-| `agent-5-bundle.md` | Non-Standard Token Accounting & DoS | SK-03, H-03, EC-09 |
-| `agent-6-bundle.md` | Precision & Rounding | SK-07, H-05 |
-| `agent-7-bundle.md` | Access Control & Admin Risks | SK-08, H-10, EC-10 |
-| `agent-8-bundle.md` | Cross-Contract Interaction & Reentrancy | SK-06, EC-02, EC-10, EC-12 |
-
-Build bundles with:
 ```bash
-cat {bundle_dir}/source.md [agent-section-files] > {bundle_dir}/agent-N-bundle.md
+bash "$SKILL_DIR/scripts/intake.sh" {TARGET_DIR} .rwaskill
 ```
 
-Print line counts for every bundle.
+Read `.rwaskill/intake-summary.txt`. Note whether `forge build` succeeded — if it
+failed, the audit can still proceed on the slice, but PoCs may need a scratch
+harness (see Step 4). Do not stop on a partial intake.
 
----
+## Step 2 — Slice (scope reduction)
 
-## Turn 3 — Spawn Agents (ALL in one message, ALL foreground)
-
-Spawn all 8 agents in parallel. Each agent receives this prompt (substitute real values):
-
-```
-You are a specialized RWA smart contract security agent. Your focus: {AGENT_FOCUS}.
-
-Your bundle file is {bundle_dir}/agent-N-bundle.md ({LINES} lines).
-Read the full bundle before producing findings.
-
-## Your Task
-
-1. Scan the source for the vulnerability patterns in your knowledge section.
-2. Apply the exploit heuristics — if the IF conditions match, flag with the stated severity.
-3. Check your assigned edge cases against the code.
-4. For each finding, produce an explicit attacker transaction chain.
-5. Do NOT report theoretical bugs without a concrete exploit path.
-
-## Output Format (per finding)
-
-FINDING {N}
-title: [concise title]
-severity: HIGH|MEDIUM|LOW
-confidence: HIGH|MEDIUM|LOW
-skill: SK-XX
-heuristic: H-XX (or NONE)
-group_key: ContractName | functionName | bug-class
-root_cause: [1 sentence — the exact mistake in code]
-exploit_chain:
-  1. [tx]
-  2. [tx]
-  N. [tx / impact]
-affected_lines: [file:line or function name]
-mitigation: [concrete fix]
-edge_case: [EC-XX if triggered, else NONE]
-
-LEAD {N}  ← use for lower-confidence issues needing more context
-[same format but mark as LEAD]
+```bash
+python3 "$SKILL_DIR/scripts/slice.py" {TARGET_DIR} --out .rwaskill/slice-blacklist.md --intake .rwaskill
 ```
 
----
+- Exit 2 = no compliance signals found. Tell the user there is nothing for the
+  blacklist node to audit, and stop. Do not invent findings.
+- Otherwise Read `.rwaskill/slice-blacklist.md`. This is your working set: the
+  signal index, the Slither function-summary map, and the selected contract
+  source. **Reason only over this slice** — do not pull in unrelated contracts.
 
-## Turn 4 — Deduplicate, Validate & Report
+## Step 3 — Triage (match bug classes)
 
-Single pass — go straight to the final report. Do NOT print an intermediate dedup list.
+Read `$SKILL_DIR/references/knowledge-base.md` (section SK-01) and
+`$SKILL_DIR/references/poc-patterns-blacklist.md`.
 
-### 1. Deduplicate
+For each contract in the slice, check the BL-01..BL-04 preconditions against the
+real code. Produce a short candidate list — for each: bug class, the exact
+file:line that triggers it, CODE vs TRUST, and the invariant a PoC must break.
+Do not report anything yet. A candidate is a hypothesis, not a finding.
 
-Group all FINDING and LEAD entries by `group_key`. Merge duplicates — keep the highest-confidence version, annotate `[agents: N]`.
+## Step 4 — Generate & Verify (the loop)
 
-Check for **composite exploit chains**: if finding A feeds into finding B (A's output is B's precondition), combine as "Chain: [A] → [B]" with combined severity = max(A, B), confidence = min(A, B).
+For every **CODE-class** candidate, write and run a PoC. This is the core of the
+skill — be rigorous, not optimistic.
 
-### 2. Gate Evaluation
+**Harness location:**
+- If the target is a Foundry project that builds, write the test into its
+  `test/` dir as `RwasKILL_<Bug>.t.sol` and run `forge test --match-path`.
+- If it is not a Foundry project, or it does not build, create a scratch project:
+  ```bash
+  D=$(mktemp -d /tmp/rwaskill-poc-XXXXXX); cd "$D"; forge init --no-git --no-commit . >/dev/null
+  ```
+  Copy in (or flatten) the contract(s) under `src/`, fix the pragma/imports
+  minimally, and write the PoC under `test/`.
 
-For each deduplicated finding, evaluate in this order — stop at the first gate that blocks:
+**Write the PoC** following `poc-patterns-blacklist.md`: name it `test_<Bug>`, use
+the inline `Vm` cheatcode interface (or forge-std if the target already uses it),
+and make the test **pass only when the exploit succeeds**.
 
-**Gate 1 — Reachability:** Can an attacker realistically reach the vulnerable code? (Is it public/external, or is there an access control gate they can bypass?)
+**Run it:**
+```bash
+forge test --match-test {test_name} -vv
+```
 
-**Gate 2 — Exploit Chain Completeness:** Is there a complete step-by-step path from attacker action to concrete impact (stolen funds, locked funds, broken invariant)?
+**Verdict:**
+- Compiles AND test passes → **CONFIRMED**. Keep the PoC; cite the result.
+- Compiles AND test fails → the bug is absent. **DROP** it (note why).
+- Does not compile → fix harness/import/setup issues and retry.
 
-**Gate 3 — RWA Context:** Does the finding account for RWA-specific trust assumptions (off-chain compliance, admin centralization, legal recourse)? If the "bug" is documented design, demote to informational.
+**Retry budget: 3 attempts per candidate.** Retries are for *harness* problems
+(imports, mocks, setUp, cheatcode signatures) — not for bending the test until it
+passes. If after 3 attempts it still won't compile, DROP it as "unverifiable in
+budget" and say so honestly. Never report a CODE-class finding without a passing
+PoC.
 
-**Gate 4 — No False Positive:** Verify against known false positives:
-- Blacklist blocking revoke: only a bug if both grant AND revoke are blocked identically
-- Emergency functions: only a bug if they can act on ACTIVE positions
-- BPS multiplication: only a bug if the divisor is provably missing (not just held in a different variable)
-- Unbounded loop: only a bug if the array is externally writable with no cap
+For every **TRUST-class** candidate (e.g. BL-04 emergency withdraw): do not force
+a CONFIRMED/DROP verdict. Optionally write a mechanism PoC, but report it as a
+centralization/trust assumption with the assumption stated explicitly.
 
-Verdict per finding: `CONFIRMED` | `DEMOTED_TO_LEAD` | `REJECTED`
+## Step 5 — Report
 
-### 3. Lead Promotion
-
-Promote LEAD → FINDING (confidence 75) if:
-- The complete exploit chain is traceable in source, OR
-- `[agents: 2+]` independently flagged the same issue
-
-### 4. Fix Verification (confidence ≥ HIGH only)
-
-Trace the attack with the proposed fix applied. Verify the fix does not introduce:
-- New DoS vectors
-- New reentrancy paths
-- Broken invariants
-
-If no safe fix exists, say so explicitly.
-
-### 5. Format Report
-
----
-
-## Report Format
+Only include CONFIRMED (PoC-backed) findings and documented TRUST assumptions.
 
 ```
 ════════════════════════════════════════════════════════════
-  RWASKILL SECURITY REPORT
-  Protocol: {detected from contracts or user input}
-  Files analyzed: {N}
-  Findings: {HIGH: N} {MEDIUM: N} {LOW: N}
+  RWASKILL REPORT — blacklist & compliance
+  Protocol: {name}
+  Contracts in slice: {N}
+  Confirmed (PoC-backed): {N}   Trust assumptions: {N}   Dropped: {N}
 ════════════════════════════════════════════════════════════
 
-## [{F-01}] {Title}
-**Severity:** HIGH | **Confidence:** HIGH | **Skill:** SK-XX | **Agents:** N
+## [BL-0X] {Title}   — CONFIRMED
+**Severity:** HIGH|MEDIUM|LOW   **Class:** CODE   **Skill:** SK-01
 
-**Root Cause**
-{1 sentence — exact code mistake}
+**Root cause**
+{1 sentence — the exact code mistake} — `{file}:{line}`
 
-**Exploit Scenario**
-1. {step}
-2. {step}
-N. Impact: {stolen amount / locked funds / broken invariant}
+**Invariant broken**
+{the property the PoC violates}
 
-**Affected Code**
-`{file}:{function}` — {brief description of the vulnerable lines}
+**Proof of concept**
+`{path to the .t.sol}` — `forge test --match-test {name}` → PASS
+```solidity
+{the test body, or the key lines}
+```
+
+**Exploit**
+1. {step} … N. Impact: {stolen/locked/…}
 
 **Mitigation**
-{concrete fix, preferably as a diff}
-
-**Edge Case**
-{EC-XX description if applicable, else omit}
+{concrete fix, ideally a diff}
 
 ---
 
-[repeat for each confirmed finding, HIGH first, then MEDIUM, then LOW]
+## Trust assumptions (not invariant bugs)
+## [BL-04] {Title} — TRUST
+{mechanism + the assumption users must accept + recommended control}
 
-════════════════════════════════════════════════════════════
-## LEADS (Unconfirmed — Needs Manual Review)
-[list leads with reason for demotion]
-
-## Edge Cases Checked
-[list all EC-XX checked and verdict]
-
-## False Positives Excluded
-[list patterns seen but ruled out and why]
+## Dropped candidates (verification failed)
+{bug class — why the PoC did not confirm: invariant held / unverifiable in budget}
 ════════════════════════════════════════════════════════════
 ```
 
-If the `--report` flag is set, also write this output to `rwaskill-report.md` in the current directory.
+If `--report` is set, also write this to `rwaskill-report.md` in cwd.
 
 ---
 
-## RWA-Specific Audit Context (Always Active)
+## Principles (keep these honest)
 
-Keep these facts in mind for every finding:
-
-1. **Compliance logic creates its own attack surface.** Blacklists and whitelists are more than access control — applied asymmetrically, they can trap users, block liquidations, or enable theft.
-
-2. **Off-chain trust is a standing risk.** Any `backendSigner`, `oracle`, or `validUntil` value sourced off-chain needs on-chain bounds, or it becomes a single point of failure.
-
-3. **NFT collateral pulls in external dependencies.** Liquidation that calls `burn()` or `transfer()` on an external NFT contract inherits all of that contract's failure modes — pause, blacklist, upgrade.
-
-4. **veToken systems have compounding exploit paths.** `poke()`, `merge()`, and `reset()` all interact with epoch checkpointing and reward accrual, so each needs checking for cross-function re-entry into reward logic.
-
-5. **Epoch boundaries are exploit boundaries.** `<=` vs `<` in an epoch loop is a HIGH-severity difference when it decides who can claim what.
-
-6. **Emergency functions are backdoors.** Any function that moves user assets under admin authority without checking active-position state is a direct theft vector.
+1. **No PoC, no CODE finding.** If you cannot make a test compile and break the
+   invariant, you do not have a confirmed bug. Report it as dropped.
+2. **A passing PoC proves the harness, not the deployment.** If you mocked away
+   the contract under test, or assumed an unrealistic setup, say so — the proof
+   is only as good as the harness.
+3. **Trust ≠ bug.** An admin doing what the code lets the admin do is a
+   centralization assumption, not an invariant break. Route it accordingly.
+4. **Stay in the slice.** Cross-contract reasoning is fine when both contracts
+   are in the slice; pulling in unrelated state is how hallucinations start.
+5. **Scope honesty.** This node covers blacklist & compliance only. Don't imply
+   broader coverage than was run.

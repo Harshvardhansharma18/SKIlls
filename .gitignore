@@ -1,5 +1,11 @@
 # Generated audit output
 rwaskill-report.md
+.rwaskill/
+
+# Foundry build artifacts (example project)
+examples/**/out/
+examples/**/cache/
+examples/**/broadcast/
 
 # Editor / OS noise
 .DS_Store
