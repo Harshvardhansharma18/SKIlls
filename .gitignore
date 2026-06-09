@@ -7,6 +7,10 @@ examples/**/out/
 examples/**/cache/
 examples/**/broadcast/
 
+# Python
+__pycache__/
+*.pyc
+
 # Editor / OS noise
 .DS_Store
 *.swp
